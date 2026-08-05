@@ -1,0 +1,33 @@
+# Based on the official FilaMan compose file:
+# https://github.com/Fire-Devils/filaman-system/blob/main/docker-compose.yml
+services:
+  filaman-system-app:
+    image: ghcr.io/fire-devils/filaman-system:latest
+    container_name: filaman-system-app
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - SECRET_KEY=${SECRET_KEY}
+      - CSRF_SECRET_KEY=${CSRF_SECRET_KEY}
+      - DEBUG=${DEBUG}
+      - CORS_ORIGINS=${CORS_ORIGINS}
+      - ADMIN_EMAIL=${ADMIN_EMAIL}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD}
+      - ADMIN_DISPLAY_NAME=${ADMIN_DISPLAY_NAME}
+      - ADMIN_LANGUAGE=${ADMIN_LANGUAGE}
+      - ADMIN_SUPERADMIN=${ADMIN_SUPERADMIN}
+    volumes:
+      - filaman_data:/app/data
+    restart: unless-stopped
+    ports:
+      - "${PORT}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  filaman_data:
