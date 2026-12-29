@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /opt/filaman
+progress() {
+  if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+    printf '\033[1;36m%s\033[0m\n' "$*"
+  else
+    echo "$*"
+  fi
+}
+app=filaman-system-app
+repo=ghcr.io/fire-devils/filaman-system
+
+free_kib() {
+  df -Pk "$1" | awk 'NR == 2 {print $4}'
+}
+
+cleanup_images() {
+  local root before after tags tag image
+  root=$(docker info --format '{{.DockerRootDir}}') || return 1
+  before=$(free_kib "$root") || return 1
+  tags=$(docker image ls --no-trunc --format '{{.Tag}} {{.ID}}' "$repo") || return 1
+  while read -r tag image; do
+    [[ $image =~ ^sha256:[0-9a-f]{64}$ ]] || continue
+    [[ $tag == "filaman-rollback-${image#sha256:}" ]] || continue
+    [[ $image != "$previous" && $image != "$current" ]] || continue
+    if ! docker image rm "$repo:$tag"; then
+      echo "Could not remove $tag. Will retry after a future update." >&2
+    fi
+  done <<< "$tags"
+  after=$(free_kib "$root") || return 1
+  awk -v delta="$((after-before))" 'BEGIN {printf "Estimated space freed: %.1f MiB\n", (delta > 0 ? delta : 0)/1024}'
+}
+case "${1:-}" in
+  welcome)
+    ip=$(ip -4 -o addr show dev eth0 | awk '{split($4,a,"/"); print a[1]}')
+    port=$(sed -n 's/^PORT=//p' .env)
+    version=$(timeout 3 docker exec "$app" cat /app/version.txt 2>/dev/null || echo offline)
+    progress "FilaMan $version | IP $ip | http://$ip:$port"
+    echo "Commands: update | update status | update logs"
+    exit 0 ;;
+  status) exec docker compose ps ;;
+  logs) exec docker compose logs --tail 100 ;;
+  -h|--help) echo "Usage: update [status|logs]"; exit 0 ;;
+  "") ;;
+  *) echo "Usage: update [status|logs]" >&2; exit 2 ;;
+esac
+
+umask 077
+exec 9>/run/filaman-update.lock
+flock -n 9 || { echo "Another update is running." >&2; exit 1; }
+docker compose config --quiet
+grep -Fxq 'DATABASE_URL=sqlite+aiosqlite:////app/data/filaman.db' .env ||
+  { echo "Only the bundled SQLite database is supported." >&2; exit 1; }
+id=$(docker compose ps -q "$app")
+[[ -n $id ]] || { echo "Start FilaMan before updating." >&2; exit 1; }
+data=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/app/data"}}{{.Source}}{{end}}{{end}}' "$id")
+[[ -n $data && -s $data/filaman.db ]] || { echo "Missing SQLite data." >&2; exit 1; }
+[[ $(docker inspect -f '{{.Config.Image}}' "$id") == "$repo:latest" ]] ||
+  { echo "Expected the official FilaMan latest image." >&2; exit 1; }
+previous=$(docker inspect -f '{{.Image}}' "$id")
+progress "[1/4] Downloading the latest FilaMan image..."
+docker compose pull
+current=$(docker image inspect -f '{{.Id}}' "$repo:latest")
+if [[ $previous == "$current" ]]; then
+  echo "Already up to date."
+  exit 0
+fi
+progress "[2/4] Stopping FilaMan and backing up data and configuration..."
+install -d -m 0700 /var/backups/filaman
+archive=$(mktemp /var/backups/filaman/"$(date -u +%Y%m%dT%H%M%SZ)"-XXXXXXXX)
+trap 'docker start "$id" >/dev/null || echo "Restart failed. Check Docker." >&2' EXIT
+docker stop -t 60 "$id" >/dev/null
+tar -czf "$archive" .env compose.yaml -C "$(dirname "$data")" "$(basename "$data")"
+tar -tzf "$archive" >/dev/null
+mv "$archive" "$archive.tar.gz"
+echo "Backup: $archive.tar.gz"
+rollback="$repo:filaman-rollback-${previous#sha256:}"
+docker image tag "$previous" "$rollback"
+echo "Previous image: $rollback"
+progress "[3/4] Applying changes and waiting for FilaMan to become healthy..."
+trap - EXIT
+if ! docker compose up -d --wait --wait-timeout 240; then
+  echo "Update failed. Run 'update logs' for details." >&2
+  exit 1
+fi
+[[ $(docker inspect -f '{{.Image}} {{.State.Health.Status}}' "$app") == "$current healthy" ]] ||
+  { echo "Could not verify the new image and health. Skipping cleanup." >&2; exit 1; }
+progress "[4/4] Removing older managed FilaMan images..."
+cleanup_images || echo "Image cleanup incomplete. Check Docker storage." >&2
+docker compose ps
+echo "FilaMan is up to date and healthy."

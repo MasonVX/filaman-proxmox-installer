@@ -21,10 +21,18 @@ ADMIN_EMAIL="admin@example.com"
 ADMIN_PASSWORD=""
 ADMIN_PASSWORD_GENERATED="false"
 SKIP_IP_CHECK="false"
+CONSOLE_MODE="tty"
 TMP_DIR=""
 CONTAINER_CREATED="false"
 
-log() { printf '[FilaMan] %s\n' "$*"; }
+step=0
+log() {
+  step=$((step+1))
+  if [[ -t 1 && -z ${NO_COLOR:-} ]]; then printf '\033[1;36m'; fi
+  printf '[FilaMan %d/6] %s' "$step" "$*"
+  if [[ -t 1 && -z ${NO_COLOR:-} ]]; then printf '\033[0m'; fi
+  printf '\n'
+}
 die() { printf '[FilaMan] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
@@ -36,6 +44,7 @@ Required:
   --gateway IP              IPv4 gateway, e.g. 192.168.178.1
 
 Options:
+  --console-shell           Give Proxmox console users a direct root shell
   --ctid ID                 Container ID (default: next available ID)
   --bridge NAME             Network bridge (default: vmbr0)
   --hostname NAME           Hostname (default: filaman)
@@ -62,6 +71,38 @@ require_value() {
   [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1."
 }
 
+prompt() {
+  local answer
+  read -r -p "$1 [${!2:-auto}]: " answer
+  if [[ -n $answer ]]; then printf -v "$2" '%s' "$answer"; fi
+}
+
+if (( $# == 0 )) && [[ -t 0 ]]; then
+  echo "FilaMan | Debian 12 | Static IPv4 | Docker Compose"
+  read -r -p "1) Standard (2 cores, 2048 MiB RAM, 8 GiB disk)  2) Expert [1]: " mode
+  [[ ${mode:-1} =~ ^[12]$ ]] || die "Invalid mode."
+  read -r -p "Static IPv4 address with prefix (required): " IP_CIDR
+  read -r -p "Gateway (required): " GATEWAY
+  prompt "Admin email" ADMIN_EMAIL
+  if [[ $mode == 2 ]]; then
+    prompt "Container ID" CTID
+    prompt "Hostname" HOSTNAME
+    prompt "Bridge" BRIDGE
+    prompt "Root storage" ROOTFS_STORAGE
+    prompt "Template storage" TEMPLATE_STORAGE
+    prompt "CPU cores" CORES
+    prompt "RAM (MiB)" MEMORY
+    prompt "Swap (MiB)" SWAP
+    prompt "Disk (GiB)" DISK_GB
+    prompt "Web port" PORT
+  fi
+  read -r -p "Grant console users a direct root shell? [y/N] " answer
+  if [[ $answer == [yY] ]]; then CONSOLE_MODE=shell; fi
+  echo "$HOSTNAME | $IP_CIDR via $GATEWAY | $BRIDGE | port $PORT | console $CONSOLE_MODE"
+  read -r -p "Create this new LXC? [y/N] " answer
+  [[ $answer == [yY] ]] || exit 0
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --ip) require_value "$@"; IP_CIDR="$2"; shift 2 ;;
@@ -79,6 +120,7 @@ while [[ $# -gt 0 ]]; do
     --admin-email) require_value "$@"; ADMIN_EMAIL="$2"; shift 2 ;;
     --admin-password) require_value "$@"; ADMIN_PASSWORD="$2"; shift 2 ;;
     --skip-ip-check) SKIP_IP_CHECK="true"; shift ;;
+    --console-shell) CONSOLE_MODE="shell"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "Unknown option: $1" ;;
   esac
@@ -108,6 +150,8 @@ trap 'on_error "$LINENO"' ERR
 [[ -n "$IP_CIDR" ]] || die "--ip is required; DHCP is not used."
 [[ -n "$GATEWAY" ]] || die "--gateway is required; DHCP is not used."
 [[ -f "$COMPOSE_TEMPLATE" ]] || die "Missing template: $COMPOSE_TEMPLATE"
+[[ -f "$SCRIPT_DIR/filaman-update" ]] || die "Missing filaman-update script."
+[[ -f "$SCRIPT_DIR/setup-tools.sh" ]] || die "Missing setup-tools.sh."
 
 for command_name in pct pveam pvesh pvesm python3 openssl ip ping; do
   command -v "$command_name" >/dev/null 2>&1 || die "Required command not found: $command_name"
@@ -207,6 +251,7 @@ pct create "$CTID" "$TEMPLATE_VOLID" \
   --features "keyctl=1,nesting=1" \
   --unprivileged 1 \
   --onboot 1 \
+  --cmode "$CONSOLE_MODE" \
   --ostype debian \
   --start 0
 CONTAINER_CREATED="true"
@@ -287,6 +332,7 @@ for _ in $(seq 1 48); do
 done
 [[ "$HEALTH" == "healthy" ]] || die "FilaMan did not become healthy in time (status: ${HEALTH:-unknown})."
 
+bash "$SCRIPT_DIR/setup-tools.sh" "$CTID"
 printf '\nFilaMan is installed.\n'
 printf '  LXC-ID:       %s\n' "$CTID"
 printf '  Hostname:     %s\n' "$HOSTNAME"
@@ -296,4 +342,4 @@ if [[ "$ADMIN_PASSWORD_GENERATED" == "true" ]]; then
   printf '  Admin password: %s\n' "$ADMIN_PASSWORD"
 fi
 printf '  Configuration: /opt/filaman (inside the LXC)\n'
-printf '\nUpdates: pct exec %s -- bash -lc '\''cd /opt/filaman && docker compose pull && docker compose up -d'\''\n' "$CTID"
+printf '\nRun update inside the LXC or pct exec %s -- /usr/local/bin/update on the host.\n' "$CTID"
